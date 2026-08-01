@@ -2,7 +2,7 @@ import express, { Request, Response } from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
-import {
+import { createClient } from '@supabase/supabase-js';import {
   INITIAL_CONSULTANTS,
   INITIAL_PROJECTS,
   INITIAL_TASKS,
@@ -88,6 +88,11 @@ if (apiKey) {
   });
 }
 
+// Initialize Supabase Backend Client
+const supabaseUrl = process.env.VITE_SUPABASE_URL || '';
+const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY || '';
+const supabase = createClient(supabaseUrl, supabaseKey);
+
 async function startServer() {
   const app = express();
   const PORT = 3000;
@@ -100,8 +105,58 @@ async function startServer() {
   });
 
   // Get all consultants (CRM Data)
-  app.get('/api/consultants', (req: Request, res: Response) => {
-    res.json({ consultants: consultantsStore });
+  app.get('/api/consultants', async (req: Request, res: Response) => {
+    try {
+      if (!supabaseUrl || !supabaseKey) {
+        throw new Error('Supabase configuration is missing or unavailable.');
+      }
+      
+      const { data, error } = await supabase
+        .from('consultants')
+        .select('*')
+        .order('created_at', { ascending: false });
+        
+      if (error) throw error;
+      
+      // Map DB rows back to the frontend's expected TypeScript interface
+      const mappedConsultants = data.map(row => ({
+        id: row.display_id,
+        appointmentId: row.appointment_id,
+        kitNumber: row.kit_number || undefined,
+        token: '', // Tokens are not stored in DB yet, unmigrated APIs handle them in memory
+        tokenExpiry: '',
+        name: row.name,
+        email: row.email,
+        mobile: row.mobile,
+        address: row.address || '',
+        city: row.city || '',
+        state: row.state || '',
+        country: row.country || '',
+        profession: row.profession || '',
+        referralCode: 'DIRECT-RECRUIT',
+        status: row.status,
+        createdAt: row.created_at,
+        issueDate: row.created_at.slice(0, 10),
+        expiryDate: '',
+        acceptedAt: row.accepted_at || undefined,
+        ipAddress: row.ip_address || undefined,
+        browser: row.browser || undefined,
+        device: row.device || undefined,
+        location: row.location || undefined,
+        digitalSignature: row.digital_signature || undefined,
+        kitReleased: !!row.kit_number,
+        learningStatus: row.learning_status,
+        learningProgressPercentage: row.learning_progress_percentage,
+        greenCredits: 0,
+        clientCount: 0,
+        projectCount: 0
+      }));
+
+      res.json({ consultants: mappedConsultants });
+    } catch (err: any) {
+      console.error('Supabase GET /consultants error:', err);
+      res.status(500).json({ error: err.message || 'Failed to fetch consultants from database' });
+    }
   });
 
   // Get notifications log
@@ -110,7 +165,7 @@ async function startServer() {
   });
 
   // Step 1 - 8: Register Consultant & Auto-generate IDs, Tokens, Appointment
-  app.post('/api/consultants/register', (req: Request, res: Response) => {
+  app.post('/api/consultants/register', async (req: Request, res: Response) => {
     try {
       const { name, email, mobile, address, city, state, country, profession, referralCode } = req.body;
 
@@ -118,16 +173,36 @@ async function startServer() {
         return res.status(400).json({ error: 'Name, Email, and Mobile are required.' });
       }
 
-      // Check existing email
-      const existing = consultantsStore.find(c => c.email.toLowerCase() === email.toLowerCase());
-      if (existing) {
+      if (!supabaseUrl || !supabaseKey) {
+        throw new Error('Supabase configuration is missing or unavailable.');
+      }
+
+      // Check existing email in Supabase
+      const { data: existingData, error: checkError } = await supabase
+        .from('consultants')
+        .select('id, display_id')
+        .eq('email', email.toLowerCase())
+        .is('deleted_at', null)
+        .maybeSingle();
+
+      if (checkError && checkError.code !== 'PGRST116') {
+        throw checkError;
+      }
+
+      if (existingData) {
         return res.status(400).json({
-          error: `A consultant with email ${email} is already registered under ID ${existing.id}.`
+          error: `A consultant with email ${email} is already registered under ID ${existingData.display_id}.`
         });
       }
 
-      // Generate Auto-Incremented Consultant ID (ECO-NZC-2026-XXXXXX)
-      const count = consultantsStore.length + 1;
+      // Generate Auto-Incremented Consultant ID based on Supabase count
+      const { count: supabaseCount, error: countError } = await supabase
+        .from('consultants')
+        .select('*', { count: 'exact', head: true });
+        
+      if (countError) throw countError;
+      
+      const count = (supabaseCount || consultantsStore.length) + 1;
       const consultantId = `ECO-NZC-2026-${padZero(count, 6)}`;
 
       // Generate Appointment ID (APT-YYYYMMDD-XXXXXX)
@@ -144,6 +219,30 @@ async function startServer() {
 
       const issueDateStr = now.toISOString().slice(0, 10);
       const expiryDateStr = expiry.toISOString().slice(0, 10);
+
+      // 1. Insert into Supabase
+      const { error: insertError } = await supabase.from('consultants').insert({
+        display_id: consultantId,
+        appointment_id: appointmentId,
+        name,
+        email: email.toLowerCase(),
+        mobile,
+        profession: profession || 'Sustainability Professional',
+        address: address || '',
+        city: city || 'New Delhi',
+        state: state || 'Delhi',
+        country: country || 'India',
+        status: 'Pending',
+        learning_status: 'Not Started',
+        learning_progress_percentage: 0
+      });
+
+      if (insertError) {
+        if (insertError.code === '23505') {
+          return res.status(400).json({ error: 'A consultant with this email or mobile is already registered.' });
+        }
+        throw insertError;
+      }
 
       const newConsultant: Consultant = {
         id: consultantId,
@@ -171,6 +270,8 @@ async function startServer() {
         projectCount: 0
       };
 
+      // 2. Also push to in-memory array to keep unmigrated APIs (like acceptance) working seamlessly
+      // TODO(Migration): Remove this compatibility layer after all modules migrate to Supabase.
       consultantsStore.unshift(newConsultant);
 
       const acceptanceUrl = `https://ecopoly.org/consultant/accept/${token}`;
