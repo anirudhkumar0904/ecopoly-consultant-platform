@@ -1,4 +1,20 @@
-import express, { Request, Response } from 'express';
+import express, { Request, Response, NextFunction } from 'express';
+import cookieParser from 'cookie-parser';
+import { createClient } from '@supabase/supabase-js';
+import dotenv from 'dotenv';
+dotenv.config();
+
+declare global {
+  namespace Express {
+    interface Request {
+      user?: any;
+    }
+  }
+}
+
+const supabaseUrl = process.env.VITE_SUPABASE_URL || '';
+const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY || '';
+const supabase = createClient(supabaseUrl, supabaseKey);
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
@@ -93,6 +109,125 @@ async function startServer() {
   const PORT = 3000;
 
   app.use(express.json({ limit: '10mb' }));
+  app.use(cookieParser());
+
+  // --- AUTH MIDDLEWARE ---
+  const verifyAuth = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const accessToken = req.cookies['sb-access-token'];
+      if (!accessToken) return res.status(401).json({ error: 'Unauthorized: No token provided' });
+      
+      const { data: { user }, error } = await supabase.auth.getUser(accessToken);
+      if (error || !user) return res.status(401).json({ error: 'Unauthorized: Invalid token' });
+      
+      req.user = user;
+      next();
+    } catch (err) {
+      console.error('Auth verification error:', err);
+      res.status(500).json({ error: 'Internal server error during authentication' });
+    }
+  };
+
+  const requireAdmin = async (req: Request, res: Response, next: NextFunction) => {
+    if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
+    if (req.user.email?.includes('admin')) {
+      next();
+    } else {
+      res.status(403).json({ error: 'Forbidden: Admin access required' });
+    }
+  };
+
+  const requireConsultant = async (req: Request, res: Response, next: NextFunction) => {
+    if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
+    next();
+  };
+
+  // --- AUTH API ROUTES ---
+  app.post('/api/auth/login', async (req: Request, res: Response) => {
+    try {
+      const { email, password } = req.body;
+      if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
+
+      const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+      
+      if (error || !data.session) {
+        console.error('Login failed for', email, error?.message);
+        if (data?.user) {
+          const { error: insertErr } = await supabase.from('login_history').insert({ user_id: data.user.id, status: 'FAILED' });
+          if (insertErr) console.error(insertErr);
+        }
+        return res.status(401).json({ error: error?.message || 'Login failed' });
+      }
+
+      const { error: histErr } = await supabase.from('login_history').insert({ user_id: data.user.id, status: 'SUCCESS' });
+      if (histErr) console.error(histErr);
+      const { error: upErr } = await supabase.from('users').upsert({ id: data.user.id }, { onConflict: 'id' });
+      if (upErr) console.error(upErr);
+
+      const cookieOptions = {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
+        sameSite: 'strict' as const,
+        maxAge: 7 * 24 * 60 * 60 * 1000 // 7 days
+      };
+      
+      res.cookie('sb-access-token', data.session.access_token, cookieOptions);
+      res.cookie('sb-refresh-token', data.session.refresh_token, cookieOptions);
+      
+      res.json({ message: 'Login successful', user: data.user });
+    } catch (err) {
+      console.error('Login error:', err);
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
+  app.post('/api/auth/refresh', async (req: Request, res: Response) => {
+    try {
+      const refreshToken = req.cookies['sb-refresh-token'];
+      if (!refreshToken) return res.status(401).json({ error: 'No refresh token' });
+
+      const { data, error } = await supabase.auth.refreshSession({ refresh_token: refreshToken });
+      
+      if (error || !data.session) {
+        res.clearCookie('sb-access-token');
+        res.clearCookie('sb-refresh-token');
+        return res.status(401).json({ error: 'Invalid refresh token' });
+      }
+
+      const cookieOptions = {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
+        sameSite: 'strict' as const,
+        maxAge: 7 * 24 * 60 * 60 * 1000
+      };
+      
+      res.cookie('sb-access-token', data.session.access_token, cookieOptions);
+      res.cookie('sb-refresh-token', data.session.refresh_token, cookieOptions);
+      
+      res.json({ message: 'Token refreshed' });
+    } catch (err) {
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
+  app.post('/api/auth/logout', async (req: Request, res: Response) => {
+    try {
+      const accessToken = req.cookies['sb-access-token'];
+      if (accessToken) {
+        const { error } = await supabase.auth.signOut(accessToken);
+        if (error) console.error('Signout error:', error);
+      }
+      res.clearCookie('sb-access-token');
+      res.clearCookie('sb-refresh-token');
+      res.json({ message: 'Logged out successfully' });
+    } catch (err) {
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
+  app.get('/api/auth/me', verifyAuth, (req: Request, res: Response) => {
+    res.json({ user: req.user });
+  });
 
   // API Routes
   app.get('/api/health', (req: Request, res: Response) => {
