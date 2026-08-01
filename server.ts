@@ -367,14 +367,12 @@ async function startServer() {
         });
       }
 
-      // Generate Auto-Incremented Consultant ID based on Supabase count
-      const { count: supabaseCount, error: countError } = await supabase
-        .from('consultants')
-        .select('*', { count: 'exact', head: true });
-        
-      if (countError) throw countError;
+      // Generate Auto-Incremented Consultant ID via Sequence (Atomic)
+      const { data: seqValue, error: seqError } = await supabase.rpc('get_next_consultant_sequence');
       
-      const count = (supabaseCount || consultantsStore.length) + 1;
+      if (seqError) throw seqError;
+      
+      const count = seqValue || (consultantsStore.length + 1);
       const consultantId = `ECO-NZC-2026-${padZero(count, 6)}`;
 
       // Generate Appointment ID (APT-YYYYMMDD-XXXXXX)
@@ -580,10 +578,19 @@ async function startServer() {
         .maybeSingle();
       
       if (invError || !invData) {
-        return res.status(404).json({ error: 'Invalid or expired token.' });
+        return res.status(404).json({ error: 'Invalid invitation token.' });
       }
+      
       if (invData.status === 'accepted') {
-        return res.json({ success: true, message: 'Already accepted.' });
+        return res.status(400).json({ error: 'This appointment has already been accepted and the token cannot be reused.' });
+      }
+      
+      if (invData.status !== 'pending') {
+        return res.status(400).json({ error: 'This invitation token is not in a valid pending state.' });
+      }
+      
+      if (new Date(invData.expires_at) < new Date()) {
+        return res.status(400).json({ error: 'This invitation token has expired.' });
       }
 
       // Calculate Kit Number from DB
