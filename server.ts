@@ -1,0 +1,1009 @@
+import express, { Request, Response } from 'express';
+import path from 'path';
+import { createServer as createViteServer } from 'vite';
+import { GoogleGenAI } from '@google/genai';
+import {
+  INITIAL_CONSULTANTS,
+  INITIAL_PROJECTS,
+  INITIAL_TASKS,
+  INITIAL_ECO_MALL_PRODUCTS,
+  INITIAL_WALLETS,
+  INITIAL_ECO_MALL_ORDERS,
+  INITIAL_CLIENT_ACCOUNTS,
+  INITIAL_DIGITAL_KIT_LIBRARY
+} from './src/data/mockData';
+import {
+  Consultant,
+  NotificationLog,
+  NetZeroProject,
+  RealTimeTask,
+  EcoMallProduct,
+  ConsultantWallet,
+  EcoMallOrder,
+  ClientAccount,
+  DigitalKitLibraryItem
+} from './src/types.js';
+
+// In-memory store for Consultants and Notifications (Google Sheet CRM Simulator)
+let consultantsStore: Consultant[] = [...INITIAL_CONSULTANTS];
+let projectsStore: NetZeroProject[] = [...INITIAL_PROJECTS];
+let tasksStore: RealTimeTask[] = [...INITIAL_TASKS];
+let ecoMallProductsStore: EcoMallProduct[] = [...INITIAL_ECO_MALL_PRODUCTS];
+let walletsStore: Record<string, ConsultantWallet> = { ...INITIAL_WALLETS };
+let ecoMallOrdersStore: EcoMallOrder[] = [...INITIAL_ECO_MALL_ORDERS];
+let clientAccountsStore: ClientAccount[] = [...INITIAL_CLIENT_ACCOUNTS];
+let digitalKitLibraryStore: DigitalKitLibraryItem[] = [...INITIAL_DIGITAL_KIT_LIBRARY];
+
+let notificationsLog: NotificationLog[] = [
+  {
+    id: 'NOTIF-001',
+    type: 'Email',
+    recipient: 'rajesh.sharma@example.com',
+    subjectOrHeader: 'Ecopoly Net Zero Appointment Letter & Acceptance Link',
+    messagePreview: 'Dear Dr. Rajesh Sharma, congratulations on your appointment as Ecopoly Net Zero Consultant (ECO-NZC-2026-000001)...',
+    timestamp: '2026-07-20T09:30:05.000Z',
+    status: 'Delivered',
+    channel: 'Gmail API'
+  },
+  {
+    id: 'NOTIF-002',
+    type: 'WhatsApp',
+    recipient: '+919876543210',
+    subjectOrHeader: 'Ecopoly Onboarding Welcome',
+    messagePreview: 'Congratulations! Your Consultant ID is ECO-NZC-2026-000001. Accept your appointment here: https://ecopoly.org/consultant/accept/a8f9e12c...',
+    timestamp: '2026-07-20T09:30:08.000Z',
+    status: 'Delivered',
+    channel: 'WhatsApp Business API'
+  }
+];
+
+// Helper to pad numbers
+function padZero(num: number, size: number): string {
+  let s = num + '';
+  while (s.length < size) s = '0' + s;
+  return s;
+}
+
+// Random token generator
+function generateToken(length = 64): string {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let token = '';
+  for (let i = 0; i < length; i++) {
+    token += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  return token;
+}
+
+// Initialize Gemini Client server-side
+const apiKey = process.env.GEMINI_API_KEY;
+let aiClient: GoogleGenAI | null = null;
+if (apiKey) {
+  aiClient = new GoogleGenAI({
+    apiKey: apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build'
+      }
+    }
+  });
+}
+
+async function startServer() {
+  const app = express();
+  const PORT = 3000;
+
+  app.use(express.json({ limit: '10mb' }));
+
+  // API Routes
+  app.get('/api/health', (req: Request, res: Response) => {
+    res.json({ status: 'ok', timestamp: new Date().toISOString() });
+  });
+
+  // Get all consultants (CRM Data)
+  app.get('/api/consultants', (req: Request, res: Response) => {
+    res.json({ consultants: consultantsStore });
+  });
+
+  // Get notifications log
+  app.get('/api/notifications', (req: Request, res: Response) => {
+    res.json({ notifications: notificationsLog });
+  });
+
+  // Step 1 - 8: Register Consultant & Auto-generate IDs, Tokens, Appointment
+  app.post('/api/consultants/register', (req: Request, res: Response) => {
+    try {
+      const { name, email, mobile, address, city, state, country, profession, referralCode } = req.body;
+
+      if (!name || !email || !mobile) {
+        return res.status(400).json({ error: 'Name, Email, and Mobile are required.' });
+      }
+
+      // Check existing email
+      const existing = consultantsStore.find(c => c.email.toLowerCase() === email.toLowerCase());
+      if (existing) {
+        return res.status(400).json({
+          error: `A consultant with email ${email} is already registered under ID ${existing.id}.`
+        });
+      }
+
+      // Generate Auto-Incremented Consultant ID (ECO-NZC-2026-XXXXXX)
+      const count = consultantsStore.length + 1;
+      const consultantId = `ECO-NZC-2026-${padZero(count, 6)}`;
+
+      // Generate Appointment ID (APT-YYYYMMDD-XXXXXX)
+      const now = new Date();
+      const datePart = now.toISOString().slice(0, 10).replace(/-/g, '');
+      const appointmentId = `APT-${datePart}-${padZero(count, 6)}`;
+
+      // Generate 64-char Secure Token
+      const token = generateToken(64);
+
+      // Expiry dates (30 days)
+      const expiry = new Date();
+      expiry.setDate(now.getDate() + 30);
+
+      const issueDateStr = now.toISOString().slice(0, 10);
+      const expiryDateStr = expiry.toISOString().slice(0, 10);
+
+      const newConsultant: Consultant = {
+        id: consultantId,
+        appointmentId: appointmentId,
+        token: token,
+        tokenExpiry: expiry.toISOString(),
+        name,
+        email,
+        mobile,
+        address: address || '',
+        city: city || 'New Delhi',
+        state: state || 'Delhi',
+        country: country || 'India',
+        profession: profession || 'Sustainability Professional',
+        referralCode: referralCode || 'DIRECT-RECRUIT',
+        status: 'Pending',
+        createdAt: now.toISOString(),
+        issueDate: issueDateStr,
+        expiryDate: expiryDateStr,
+        kitReleased: false,
+        learningStatus: 'Not Started',
+        learningProgressPercentage: 0,
+        greenCredits: 0,
+        clientCount: 0,
+        projectCount: 0
+      };
+
+      consultantsStore.unshift(newConsultant);
+
+      const acceptanceUrl = `https://ecopoly.org/consultant/accept/${token}`;
+
+      // Log Email Notification
+      notificationsLog.unshift({
+        id: `NOTIF-${Date.now()}-E`,
+        type: 'Email',
+        recipient: email,
+        subjectOrHeader: `Official Appointment Letter: Ecopoly Net Zero Consultant (${consultantId})`,
+        messagePreview: `Dear ${name}, congratulations! Your Appointment ID is ${appointmentId}. Click acceptance link: ${acceptanceUrl}`,
+        timestamp: new Date().toISOString(),
+        status: 'Delivered',
+        channel: 'Gmail API'
+      });
+
+      // Log WhatsApp Notification
+      notificationsLog.unshift({
+        id: `NOTIF-${Date.now()}-W`,
+        type: 'WhatsApp',
+        recipient: mobile,
+        subjectOrHeader: 'Ecopoly Onboarding Welcome',
+        messagePreview: `Congratulations ${name}! Consultant ID: ${consultantId}. Review & Accept Appointment: ${acceptanceUrl}`,
+        timestamp: new Date().toISOString(),
+        status: 'Delivered',
+        channel: 'WhatsApp Business API'
+      });
+
+      res.json({
+        success: true,
+        message: 'Consultant successfully registered and appointment generated.',
+        consultant: newConsultant,
+        acceptanceUrl
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Server registration error' });
+    }
+  });
+
+  // Get consultant by token for Acceptance Page
+  app.get('/api/consultants/token/:token', (req: Request, res: Response) => {
+    const { token } = req.params;
+    const consultant = consultantsStore.find(c => c.token === token);
+    if (!consultant) {
+      return res.status(404).json({ error: 'Appointment token not found or invalid.' });
+    }
+    res.json({ consultant });
+  });
+
+  // Step 9: Send OTP for acceptance
+  app.post('/api/consultants/otp/send', (req: Request, res: Response) => {
+    const { mobile } = req.body;
+    // Mock OTP generation (e.g. 582914)
+    const mockOTP = '582914';
+    res.json({
+      success: true,
+      message: `OTP sent to ${mobile || 'registered mobile number'}.`,
+      mockCode: mockOTP
+    });
+  });
+
+  // Step 9-12: Process Acceptance
+  app.post('/api/consultants/accept', (req: Request, res: Response) => {
+    try {
+      const { token, typedName, signatureBase64, ipAddress, userAgent, location } = req.body;
+
+      const consultantIndex = consultantsStore.findIndex(c => c.token === token);
+      if (consultantIndex === -1) {
+        return res.status(404).json({ error: 'Invalid or expired token.' });
+      }
+
+      const consultant = consultantsStore[consultantIndex];
+
+      if (consultant.status === 'Accepted') {
+        return res.json({
+          success: true,
+          message: 'Appointment has already been accepted.',
+          consultant
+        });
+      }
+
+      // Generate Digital Asset Kit Number (e.g., 000001, 000002)
+      const kitIndex = consultantsStore.filter(c => c.status === 'Accepted').length + 1;
+      const kitNumber = padZero(kitIndex, 6);
+
+      const now = new Date();
+
+      const updatedConsultant: Consultant = {
+        ...consultant,
+        status: 'Accepted',
+        kitNumber: kitNumber,
+        acceptedAt: now.toISOString(),
+        ipAddress: ipAddress || '103.21.124.52',
+        browser: userAgent || 'Chrome 126.0 (Macintosh)',
+        device: 'MacBook Pro / Desktop',
+        location: location || 'New Delhi, DL, India',
+        digitalSignature: typedName || consultant.name,
+        otpVerified: true,
+        kitReleased: true,
+        learningStatus: 'In Progress',
+        learningProgressPercentage: 10
+      };
+
+      consultantsStore[consultantIndex] = updatedConsultant;
+
+      // Welcome Email
+      notificationsLog.unshift({
+        id: `NOTIF-${Date.now()}-WELCOME-E`,
+        type: 'Email',
+        recipient: consultant.email,
+        subjectOrHeader: `Welcome to Ecopoly! Digital Kit #${kitNumber} Released`,
+        messagePreview: `Dear ${consultant.name}, your acceptance is confirmed! Access your Digital Kit & Net Zero Courses in the Learning Hub.`,
+        timestamp: new Date().toISOString(),
+        status: 'Delivered',
+        channel: 'Gmail API'
+      });
+
+      // Welcome WhatsApp
+      notificationsLog.unshift({
+        id: `NOTIF-${Date.now()}-WELCOME-W`,
+        type: 'WhatsApp',
+        recipient: consultant.mobile,
+        subjectOrHeader: 'Consultant Activation Confirmed',
+        messagePreview: `Welcome aboard ${consultant.name}! Digital Kit #${kitNumber} released. Start learning at ecopoly.org/hub`,
+        timestamp: new Date().toISOString(),
+        status: 'Delivered',
+        channel: 'WhatsApp Business API'
+      });
+
+      // Admin Alert Email
+      notificationsLog.unshift({
+        id: `NOTIF-${Date.now()}-ADMIN`,
+        type: 'Email',
+        recipient: 'admin@ecopoly.org',
+        subjectOrHeader: `[ADMIN ALERT] Consultant Accepted: ${consultant.id}`,
+        messagePreview: `${consultant.name} (${consultant.profession}, ${consultant.city}) accepted appointment at ${now.toLocaleString()}.`,
+        timestamp: new Date().toISOString(),
+        status: 'Delivered',
+        channel: 'Gmail API'
+      });
+
+      res.json({
+        success: true,
+        message: 'Appointment successfully accepted and Digital Kit released!',
+        consultant: updatedConsultant
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Acceptance processing failed.' });
+    }
+  });
+
+  // Update learning progress & Green Credits
+  app.post('/api/learning/progress', (req: Request, res: Response) => {
+    const { consultantId, progress, creditsToAdd } = req.body;
+    const consultant = consultantsStore.find(c => c.id === consultantId);
+    if (!consultant) {
+      return res.status(404).json({ error: 'Consultant not found' });
+    }
+
+    consultant.learningProgressPercentage = Math.min(100, progress);
+    if (progress >= 100) {
+      consultant.learningStatus = 'Completed';
+    } else if (progress > 0) {
+      consultant.learningStatus = 'In Progress';
+    }
+
+    if (creditsToAdd) {
+      consultant.greenCredits += creditsToAdd;
+    }
+
+    res.json({ success: true, consultant });
+  });
+
+  // ---------------------------------------------------------------------------
+  // REAL-TIME PROJECTS & TASKS DISPATCHER ENDPOINTS
+  // ---------------------------------------------------------------------------
+  app.get('/api/projects', (req: Request, res: Response) => {
+    res.json({ projects: projectsStore });
+  });
+
+  app.post('/api/projects', (req: Request, res: Response) => {
+    const {
+      title,
+      clientName,
+      clients,
+      category,
+      location,
+      description,
+      payoutType,
+      totalBudget,
+      fixedPayoutAmount,
+      commissionPercent,
+      greenCreditsReward,
+      procedures,
+      paymentLevels,
+      deadline
+    } = req.body;
+
+    const newProject: NetZeroProject = {
+      id: `PRJ-2026-${100 + projectsStore.length + 1}`,
+      title: title || 'Net Zero Carbon Audit Project',
+      clientName: clientName || 'Enterprise Client',
+      clients: clients && Array.isArray(clients) ? clients : [
+        { id: `CLI-${Date.now()}-1`, clientName: clientName || 'Primary Enterprise Facility', industry: 'Industrial / Commercial', location: location || 'India Hub', revenueAllocated: Number(totalBudget) || 25000, status: 'Active', tasksAssignedCount: 1 }
+      ],
+      category: category || 'GHG Audit',
+      location: location || 'India Hub',
+      description: description || 'Scope 1, 2, & 3 GHG protocol verification and carbon offset strategy.',
+      status: 'Open',
+      payoutType: payoutType || 'Fixed Amount',
+      totalBudget: Number(totalBudget) || 25000,
+      fixedPayoutAmount: fixedPayoutAmount ? Number(fixedPayoutAmount) : (payoutType === 'Fixed Amount' ? Number(totalBudget) : undefined),
+      commissionPercent: commissionPercent ? Number(commissionPercent) : undefined,
+      greenCreditsReward: Number(greenCreditsReward) || 300,
+      digitalKit: req.body.digitalKit || {
+        kitName: `${title || 'Project'} Launch Kit`,
+        version: 'v2026.1',
+        forms: [
+          { id: `KIT-FORM-${Date.now()}-1`, title: 'On-site Energy & Emissions Intake Form', type: 'Data Intake', description: 'Interactive field audit form for recording utility bills, sub-meters, and equipment runtimes.', fieldsCount: 10, status: 'Ready' },
+          { id: `KIT-FORM-${Date.now()}-2`, title: 'Facility Onboarding Baseline Survey', type: 'Client Onboarding Form', description: 'Pre-audit questionnaire for client engineers to provide baseline building parameters.', fieldsCount: 8, status: 'Ready' }
+        ],
+        eBrochures: [
+          { id: `KIT-BRO-${Date.now()}-1`, title: `${category || 'Net Zero'} Executive E-Brochure (PDF)`, description: 'Co-branded marketing flyer and decarbonization ROI presentation for C-suite client stakeholders.', format: 'PDF Brochure', fileSize: '3.5 MB' }
+        ],
+        newsletters: [
+          { id: `KIT-NEWS-${Date.now()}-1`, title: 'Quarterly Decarbonization & ESG Insights Digest', issue: 'Issue #01', topic: 'Net Zero Roadmap Execution', summary: 'Pre-written digital newsletter template to share with client leadership to maintain advisory engagement.' }
+        ],
+        relationshipTools: [
+          { id: `KIT-TOOL-${Date.now()}-1`, title: 'Client Non-Disclosure Agreement (NDA) & Terms', toolType: 'Client Engagement Agreement & NDA', description: 'Legal framework terms of engagement ready for client signature.' },
+          { id: `KIT-TOOL-${Date.now()}-2`, title: 'Executive Kickoff Slide Deck', toolType: 'Kickoff Deck', description: '12-slide presentation deck to introduce project deliverables to client management.' }
+        ]
+      },
+      procedures: procedures && Array.isArray(procedures) ? procedures : [
+        { stepNumber: 1, title: 'Scope & Data Intake', description: 'Review energy bills, fuel invoices, and facility floorplans.', requiredDeliverable: 'Utility Matrix' },
+        { stepNumber: 2, title: 'On-site Audit & Measurements', description: 'Perform emissions measurement and equipment inspection.', requiredDeliverable: 'Audit Findings Report' }
+      ],
+      paymentLevels: paymentLevels || undefined,
+      deadline: deadline || '2026-10-31',
+      createdDate: new Date().toISOString().split('T')[0]
+    };
+
+    projectsStore.unshift(newProject);
+    res.json({ success: true, project: newProject });
+  });
+
+  app.get('/api/tasks', (req: Request, res: Response) => {
+    res.json({ tasks: tasksStore });
+  });
+
+  app.post('/api/tasks', (req: Request, res: Response) => {
+    const { projectId, clientName, title, category, payoutAmount, greenCredits, procedureSummary, consultantId, consultantName } = req.body;
+    const project = projectsStore.find(p => p.id === projectId);
+
+    const isAssigned = Boolean(consultantId && consultantName);
+
+    const newTask: RealTimeTask = {
+      id: `TASK-2026-${800 + tasksStore.length + 1}`,
+      projectId: projectId || (project ? project.id : 'PRJ-2026-101'),
+      projectTitle: project ? project.title : 'Net Zero Audit Project',
+      clientName: clientName || (project ? project.clientName : 'Client Unit 1'),
+      title: title || 'Collect Energy Baseline Data',
+      category: category || 'Data Intake',
+      payoutAmount: Number(payoutAmount) || 5000,
+      greenCredits: Number(greenCredits) || 100,
+      procedureSummary: procedureSummary || 'Follow standard operating procedure (SOP) step 1 to collect data.',
+      status: isAssigned ? 'Accepted' : 'Open',
+      consultantId: consultantId || undefined,
+      consultantName: consultantName || undefined
+    };
+
+    if (isAssigned && project) {
+      if (project.status === 'Open') {
+        project.status = 'In Progress';
+      }
+      project.assignedConsultantId = consultantId;
+      project.assignedConsultantName = consultantName;
+    }
+
+    // Add notification log if assigned to consultant
+    if (isAssigned) {
+      notificationsLog.unshift({
+        id: `NOTIF-${Date.now()}`,
+        type: 'Email',
+        recipient: consultantName ? `${consultantName} (${consultantId})` : consultantId,
+        subjectOrHeader: `New Net Zero Task Assigned: ${title}`,
+        messagePreview: `Task assigned by Admin with ₹${Number(payoutAmount).toLocaleString()} monetary reward and ${greenCredits} Green Credits. SOP: ${procedureSummary.slice(0, 80)}...`,
+        timestamp: new Date().toISOString(),
+        status: 'Delivered',
+        channel: 'Gmail API'
+      });
+    }
+
+    tasksStore.unshift(newTask);
+    res.json({ success: true, task: newTask });
+  });
+
+  app.post('/api/tasks/bulk-assign', (req: Request, res: Response) => {
+    const { projectId, clientName, title, category, payoutAmount, payoutType, rewardPercentage, greenCredits, procedureSummary, consultantsList } = req.body;
+    const project = projectsStore.find(p => p.id === projectId);
+
+    if (!Array.isArray(consultantsList) || consultantsList.length === 0) {
+      return res.status(400).json({ error: 'consultantsList must be a non-empty array' });
+    }
+
+    const createdTasks: RealTimeTask[] = [];
+
+    consultantsList.forEach((c: { id: string; name: string }) => {
+      const newTask: RealTimeTask = {
+        id: `TASK-2026-${800 + tasksStore.length + 1}`,
+        projectId: projectId || (project ? project.id : 'PRJ-2026-101'),
+        projectTitle: project ? project.title : 'Net Zero Audit Project',
+        clientName: clientName || (project ? project.clientName : 'Client Unit 1'),
+        title: title || 'Net Zero Assignment Task',
+        category: category || 'GHG Audit',
+        payoutAmount: Number(payoutAmount) || 5000,
+        greenCredits: Number(greenCredits) || 100,
+        procedureSummary: procedureSummary || 'Follow standard operating procedure (SOP) step.',
+        status: 'Accepted',
+        consultantId: c.id,
+        consultantName: c.name
+      };
+
+      tasksStore.unshift(newTask);
+      createdTasks.push(newTask);
+
+      notificationsLog.unshift({
+        id: `NOTIF-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        type: 'Email',
+        recipient: `${c.name} (${c.id})`,
+        subjectOrHeader: `New Net Zero Task Assigned: ${title}`,
+        messagePreview: `Task assigned by Admin with ${payoutType === 'Percentage-Based Reward' ? `${rewardPercentage}% Commission` : 'Fixed'} payout (₹${Number(payoutAmount).toLocaleString()}) & ${greenCredits} GCR. SOP: ${procedureSummary.slice(0, 80)}...`,
+        timestamp: new Date().toISOString(),
+        status: 'Delivered',
+        channel: 'Gmail API'
+      });
+    });
+
+    if (project && project.status === 'Open') {
+      project.status = 'In Progress';
+    }
+
+    res.json({ success: true, count: createdTasks.length, tasks: createdTasks });
+  });
+
+  // Consultant accepts task
+  app.post('/api/tasks/:id/accept', (req: Request, res: Response) => {
+    const { consultantId, consultantName } = req.body;
+    const task = tasksStore.find(t => t.id === req.params.id);
+    if (!task) return res.status(404).json({ error: 'Task not found' });
+
+    task.status = 'Accepted';
+    task.consultantId = consultantId;
+    task.consultantName = consultantName;
+
+    // Update project status
+    const project = projectsStore.find(p => p.id === task.projectId);
+    if (project && project.status === 'Open') {
+      project.status = 'In Progress';
+      project.assignedConsultantId = consultantId;
+      project.assignedConsultantName = consultantName;
+    }
+
+    res.json({ success: true, task });
+  });
+
+  // Consultant submits performance & output proof
+  app.post('/api/tasks/:id/submit', (req: Request, res: Response) => {
+    const { submissionNotes, proofDocumentUrl, metricsSubmitted } = req.body;
+    const task = tasksStore.find(t => t.id === req.params.id);
+    if (!task) return res.status(404).json({ error: 'Task not found' });
+
+    task.status = 'Submitted';
+    task.submittedAt = new Date().toISOString();
+    task.submissionNotes = submissionNotes || 'Task completed as per standard procedure.';
+    task.proofDocumentUrl = proofDocumentUrl || 'https://ecopoly.org/docs/audit_report_proof.pdf';
+    task.metricsSubmitted = metricsSubmitted || { co2eReducedTons: 15, kwhSaved: 25000, auditScore: 95 };
+
+    res.json({ success: true, task });
+  });
+
+  // Admin approves task submission -> Credits consultant wallet & Green credits
+  app.post('/api/tasks/:id/approve', (req: Request, res: Response) => {
+    const { adminFeedback } = req.body;
+    const task = tasksStore.find(t => t.id === req.params.id);
+    if (!task) return res.status(404).json({ error: 'Task not found' });
+
+    task.status = 'Approved';
+    task.approvedAt = new Date().toISOString();
+    task.adminFeedback = adminFeedback || 'Approved by Ecopoly Admin Desk.';
+
+    const consultantId = task.consultantId || 'ECO-NZC-2026-000001';
+
+    // Helper: Initialize wallet if not present
+    if (!walletsStore[consultantId]) {
+      walletsStore[consultantId] = {
+        consultantId,
+        totalBalance: 0,
+        pendingPayouts: 0,
+        totalEarnedToDate: 0,
+        totalGreenCredits: 0,
+        transactions: []
+      };
+    }
+
+    const wallet = walletsStore[consultantId];
+    wallet.totalBalance += task.payoutAmount;
+    wallet.totalEarnedToDate += task.payoutAmount;
+    wallet.totalGreenCredits += task.greenCredits;
+
+    wallet.transactions.unshift({
+      id: `TXN-${Date.now()}`,
+      date: new Date().toISOString(),
+      type: 'Task Milestone',
+      description: `Approved Task ${task.id}: ${task.title}`,
+      amount: task.payoutAmount,
+      greenCredits: task.greenCredits,
+      status: 'Credited',
+      referenceId: task.id,
+      projectId: task.projectId,
+      projectTitle: task.projectTitle,
+      clientName: task.clientName || 'General Project Client'
+    });
+
+    // Also update consultant profile green credits in main store
+    const consultant = consultantsStore.find(c => c.id === consultantId);
+    if (consultant) {
+      consultant.greenCredits += task.greenCredits;
+      consultant.projectCount += 1;
+    }
+
+    res.json({ success: true, task, wallet });
+  });
+
+  // ---------------------------------------------------------------------------
+  // ECO MALL & CONSULTANT PREDEFINED INCOME ENDPOINTS
+  // ---------------------------------------------------------------------------
+  app.get('/api/eco-mall/products', (req: Request, res: Response) => {
+    res.json({ products: ecoMallProductsStore });
+  });
+
+  app.post('/api/eco-mall/products', (req: Request, res: Response) => {
+    const { title, category, price, consultantIncome, consultantCommissionPercent, greenCredits, description, imageUrl, specifications } = req.body;
+    const priceNum = Number(price) || 20000;
+    const incomeNum = consultantIncome ? Number(consultantIncome) : Math.round(priceNum * 0.15);
+
+    const newProduct: EcoMallProduct = {
+      id: `MALL-PROD-${padZero(ecoMallProductsStore.length + 1, 3)}`,
+      title: title || 'Net Zero Carbon Monitoring Node',
+      category: category || 'Audit Hardware',
+      price: priceNum,
+      consultantIncome: incomeNum,
+      consultantCommissionPercent: consultantCommissionPercent ? Number(consultantCommissionPercent) : 15,
+      greenCredits: Number(greenCredits) || 150,
+      description: description || 'Ecopoly certified Net Zero hardware/software tool for carbon consultants.',
+      imageUrl: imageUrl || 'https://images.unsplash.com/photo-1581092160607-ee22621dd758?auto=format&fit=crop&w=600&q=80',
+      specifications: specifications && Array.isArray(specifications) ? specifications : ['Ecopoly Certified', '1 Year Warranty', 'Full API Access'],
+      inStock: true,
+      featured: true
+    };
+
+    ecoMallProductsStore.unshift(newProduct);
+    res.json({ success: true, product: newProduct });
+  });
+
+  app.get('/api/eco-mall/orders', (req: Request, res: Response) => {
+    res.json({ orders: ecoMallOrdersStore });
+  });
+
+  // Place Eco Mall order -> Credits predefined income directly to consultant wallet
+  app.post('/api/eco-mall/orders', (req: Request, res: Response) => {
+    const { productId, consultantId, clientName, clientMobile } = req.body;
+    const product = ecoMallProductsStore.find(p => p.id === productId);
+    if (!product) return res.status(404).json({ error: 'Product not found' });
+
+    const cId = consultantId || 'ECO-NZC-2026-000001';
+    const consultant = consultantsStore.find(c => c.id === cId);
+    const consultantName = consultant ? consultant.name : 'Ecopoly Consultant';
+
+    const newOrder: EcoMallOrder = {
+      id: `ORD-2026-${700 + ecoMallOrdersStore.length + 1}`,
+      productId: product.id,
+      productTitle: product.title,
+      consultantId: cId,
+      consultantName,
+      clientName: clientName || 'Client Business Entity',
+      clientMobile: clientMobile || '+91 9344621432',
+      saleAmount: product.price,
+      consultantEarnedIncome: product.consultantIncome,
+      greenCreditsAwarded: product.greenCredits,
+      orderDate: new Date().toISOString(),
+      status: 'Completed & Paid'
+    };
+
+    ecoMallOrdersStore.unshift(newOrder);
+
+    // Credit consultant wallet instantly
+    if (!walletsStore[cId]) {
+      walletsStore[cId] = {
+        consultantId: cId,
+        totalBalance: 0,
+        pendingPayouts: 0,
+        totalEarnedToDate: 0,
+        totalGreenCredits: 0,
+        transactions: []
+      };
+    }
+
+    const wallet = walletsStore[cId];
+    wallet.totalBalance += product.consultantIncome;
+    wallet.totalEarnedToDate += product.consultantIncome;
+    wallet.totalGreenCredits += product.greenCredits;
+
+    wallet.transactions.unshift({
+      id: `TXN-${Date.now()}`,
+      date: new Date().toISOString(),
+      type: 'Eco Mall Commission',
+      description: `Eco Mall Sale: ${product.title} to ${newOrder.clientName}`,
+      amount: product.consultantIncome,
+      greenCredits: product.greenCredits,
+      status: 'Credited',
+      referenceId: newOrder.id
+    });
+
+    if (consultant) {
+      consultant.greenCredits += product.greenCredits;
+      consultant.clientCount += 1;
+    }
+
+    res.json({ success: true, order: newOrder, wallet });
+  });
+
+  // Get Consultant Wallet
+  app.get('/api/wallet/:consultantId', (req: Request, res: Response) => {
+    const consultantId = req.params.consultantId;
+    if (!walletsStore[consultantId]) {
+      walletsStore[consultantId] = {
+        consultantId,
+        totalBalance: 0,
+        pendingPayouts: 0,
+        totalEarnedToDate: 0,
+        totalGreenCredits: 0,
+        transactions: []
+      };
+    }
+    res.json({ wallet: walletsStore[consultantId] });
+  });
+
+  // ---------------------------------------------------------------------------
+  // CLIENT ACCOUNT FUNNEL & MULTI-PROJECT EXPANSION ENDPOINTS
+  // Permanent Account Ownership Rule:
+  // A client once assigned to a consultant remains their permanent relationship.
+  // All future multi-project / multi-product billing credits earnings to that consultant.
+  // ---------------------------------------------------------------------------
+
+  app.get('/api/client-accounts', (req: Request, res: Response) => {
+    res.json({ clientAccounts: clientAccountsStore });
+  });
+
+  // Create new Client Account in Funnel
+  app.post('/api/client-accounts', (req: Request, res: Response) => {
+    try {
+      const {
+        clientName,
+        companyName,
+        industry,
+        contactPerson,
+        email,
+        phone,
+        city,
+        location,
+        owningConsultantId,
+        owningConsultantName,
+        initialProjectId,
+        notes
+      } = req.body;
+
+      if (!clientName || !owningConsultantId) {
+        return res.status(400).json({ error: 'Client Name and Owning Consultant ID are required.' });
+      }
+
+      const consultant = consultantsStore.find(c => c.id === owningConsultantId);
+      const cName = owningConsultantName || (consultant ? consultant.name : 'Unassigned Consultant');
+
+      const newAccount: ClientAccount = {
+        id: `CLI-ACC-${100 + clientAccountsStore.length + 1}`,
+        clientName,
+        companyName: companyName || clientName,
+        industry: industry || 'Commercial Enterprise',
+        contactPerson: contactPerson || 'Facility Manager',
+        email: email || 'contact@client.com',
+        phone: phone || '+919000000000',
+        city: city || 'New Delhi',
+        location: location || 'Delhi NCR',
+        owningConsultantId,
+        owningConsultantName: cName,
+        createdAt: new Date().toISOString(),
+        funnelStage: 'Prospect / Lead',
+        enrolledProjectIds: initialProjectId ? [initialProjectId] : ['PRJ-2026-101'],
+        purchasedProductIds: [],
+        totalBillingRevenue: 25000,
+        totalConsultantEarningsFromClient: 5000,
+        greenCreditsGenerated: 150,
+        notes: notes || 'Prospect client added to consultant funnel.'
+      };
+
+      clientAccountsStore.unshift(newAccount);
+
+      if (consultant) {
+        consultant.clientCount += 1;
+      }
+
+      // Log notification
+      notificationsLog.unshift({
+        id: `NOTIF-${Date.now()}`,
+        type: 'Email',
+        recipient: `${cName} (${owningConsultantId})`,
+        subjectOrHeader: `New Client Account Created: ${clientName}`,
+        messagePreview: `Client ${clientName} (${companyName || clientName}) permanently assigned to your account portfolio in stage: Prospect / Lead.`,
+        timestamp: new Date().toISOString(),
+        status: 'Delivered',
+        channel: 'Gmail API'
+      });
+
+      res.json({ success: true, clientAccount: newAccount });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to create client account.' });
+    }
+  });
+
+  // Update Funnel Stage
+  app.post('/api/client-accounts/:id/update-stage', (req: Request, res: Response) => {
+    const { funnelStage, notes } = req.body;
+    const account = clientAccountsStore.find(a => a.id === req.params.id);
+    if (!account) return res.status(404).json({ error: 'Client account not found' });
+
+    account.funnelStage = funnelStage || account.funnelStage;
+    if (notes) account.notes = notes;
+
+    res.json({ success: true, clientAccount: account });
+  });
+
+  // Multi-Project / Multi-Product Expansion: Enroll existing client into additional projects/products
+  app.post('/api/client-accounts/:id/enroll-project', (req: Request, res: Response) => {
+    const { projectId, productId, additionalBilling, additionalEarnings, additionalGreenCredits } = req.body;
+    const account = clientAccountsStore.find(a => a.id === req.params.id);
+    if (!account) return res.status(404).json({ error: 'Client account not found' });
+
+    if (projectId && !account.enrolledProjectIds.includes(projectId)) {
+      account.enrolledProjectIds.push(projectId);
+    }
+    if (productId && (!account.purchasedProductIds || !account.purchasedProductIds.includes(productId))) {
+      if (!account.purchasedProductIds) account.purchasedProductIds = [];
+      account.purchasedProductIds.push(productId);
+    }
+
+    const billingAdd = Number(additionalBilling) || 35000;
+    const earningsAdd = Number(additionalEarnings) || 5250;
+    const creditsAdd = Number(additionalGreenCredits) || 200;
+
+    account.totalBillingRevenue += billingAdd;
+    account.totalConsultantEarningsFromClient += earningsAdd;
+    account.greenCreditsGenerated += creditsAdd;
+
+    // Credit consultant wallet
+    const cId = account.owningConsultantId;
+    if (!walletsStore[cId]) {
+      walletsStore[cId] = {
+        consultantId: cId,
+        totalBalance: 0,
+        pendingPayouts: 0,
+        totalEarnedToDate: 0,
+        totalGreenCredits: 0,
+        transactions: []
+      };
+    }
+
+    const wallet = walletsStore[cId];
+    wallet.totalBalance += earningsAdd;
+    wallet.totalEarnedToDate += earningsAdd;
+    wallet.totalGreenCredits += creditsAdd;
+
+    const prj = projectsStore.find(p => p.id === projectId);
+    const prjTitle = prj ? prj.title : 'Net Zero Project Expansion';
+
+    wallet.transactions.unshift({
+      id: `TXN-${Date.now()}`,
+      date: new Date().toISOString(),
+      type: 'Project Payout',
+      description: `Account Multi-Project Enrollment: ${account.clientName} enrolled in ${prjTitle}`,
+      amount: earningsAdd,
+      greenCredits: creditsAdd,
+      status: 'Credited',
+      referenceId: account.id,
+      projectId: projectId || 'PRJ-EXPANSION',
+      projectTitle: prjTitle,
+      clientName: account.clientName
+    });
+
+    const consultant = consultantsStore.find(c => c.id === cId);
+    if (consultant) {
+      consultant.greenCredits += creditsAdd;
+    }
+
+    res.json({ success: true, clientAccount: account, wallet });
+  });
+
+  // ---------------------------------------------------------------------------
+  // DIGITAL KIT LIBRARY & ADMIN DOCUMENT MANAGEMENT ENDPOINTS
+  // ---------------------------------------------------------------------------
+  app.get('/api/digital-kit-library', (req: Request, res: Response) => {
+    res.json({ library: digitalKitLibraryStore });
+  });
+
+  app.post('/api/digital-kit-library', (req: Request, res: Response) => {
+    const {
+      title,
+      category,
+      format,
+      fileSize,
+      description,
+      targetProjectId,
+      targetProjectTitle,
+      previewContent,
+      uploadedBy
+    } = req.body;
+
+    if (!title || !category) {
+      return res.status(400).json({ error: 'Title and Category are required' });
+    }
+
+    const prj = projectsStore.find(p => p.id === targetProjectId);
+
+    const newItem: DigitalKitLibraryItem = {
+      id: `KIT-${category.substring(0, 3).toUpperCase()}-${padZero(digitalKitLibraryStore.length + 1, 3)}`,
+      title,
+      category: category || 'E-Brochure',
+      format: format || 'PDF',
+      fileSize: fileSize || '2.5 MB',
+      description: description || 'Official digital kit asset uploaded by Net Zero Administration.',
+      uploadedBy: uploadedBy || 'Admin - Net Zero Directorate',
+      uploadedAt: new Date().toISOString(),
+      targetProjectId: targetProjectId || undefined,
+      targetProjectTitle: targetProjectTitle || (prj ? prj.title : undefined),
+      downloadsCount: 0,
+      previewContent: previewContent || `[OFFICIAL DIGITAL ASSET PREVIEW]\nDocument: ${title}\nCategory: ${category}\nTarget Project: ${targetProjectTitle || 'All Projects'}`
+    };
+
+    digitalKitLibraryStore.unshift(newItem);
+    res.json({ success: true, item: newItem, library: digitalKitLibraryStore });
+  });
+
+  app.post('/api/digital-kit-library/:id/increment-download', (req: Request, res: Response) => {
+    const item = digitalKitLibraryStore.find(k => k.id === req.params.id);
+    if (item) {
+      item.downloadsCount += 1;
+      return res.json({ success: true, item });
+    }
+    res.status(404).json({ error: 'Digital kit asset not found' });
+  });
+
+  app.delete('/api/digital-kit-library/:id', (req: Request, res: Response) => {
+    digitalKitLibraryStore = digitalKitLibraryStore.filter(k => k.id !== req.params.id);
+    res.json({ success: true, library: digitalKitLibraryStore });
+  });
+
+  // WIPE ALL SAMPLE DATA (LIVE SYSTEM INITIALIZATION)
+  app.post('/api/admin/wipe-sample-data', (req: Request, res: Response) => {
+    consultantsStore = [];
+    projectsStore = [];
+    tasksStore = [];
+    ecoMallOrdersStore = [];
+    clientAccountsStore = [];
+    notificationsLog = [];
+    walletsStore = {};
+    digitalKitLibraryStore = [];
+
+    res.json({
+      success: true,
+      message: 'All sample data erased. System initialized for live production data.',
+      consultants: consultantsStore,
+      projects: projectsStore,
+      tasks: tasksStore,
+      clientAccounts: clientAccountsStore,
+      orders: ecoMallOrdersStore
+    });
+  });
+
+  // AI Assistant endpoint using Gemini 3.6 Flash
+  app.post('/api/ai/consultant-guide', async (req: Request, res: Response) => {
+    try {
+      const { profession, city, prompt } = req.body;
+
+      if (!aiClient) {
+        return res.status(200).json({
+          text: `[Gemini API Offline Mode]: As an Ecopoly Net Zero Consultant in ${city || 'your region'} with a background in ${profession || 'Sustainability'}, focus on Scope 1 & 2 energy audits first. Offer local SMEs a 30-minute preliminary carbon assessment using our survey template.`
+        });
+      }
+
+      const response = await aiClient.models.generateContent({
+        model: 'gemini-3.6-flash',
+        contents: prompt || `Act as Ecopoly's AI Net Zero Strategy Director. Provide 3 specific, high-impact consulting strategies for a newly appointed Ecopoly Net Zero Consultant whose profession is "${profession || 'Consultant'}" located in "${city || 'India'}". Detail how they can pitch green credits and ESG audits to local corporate clients.`,
+        config: {
+          systemInstruction: 'You are Ecopoly AI Strategy Director (Promoted by Xylem Foundations). You empower Net Zero Consultants with actionable carbon accounting, ESG advice, and client pitch strategies. Be encouraging, concise, professional, and practical.'
+        }
+      });
+
+      res.json({ text: response.text || 'Unable to generate response.' });
+    } catch (err: any) {
+      console.error('Gemini API Error:', err);
+      res.status(500).json({
+        error: err.message || 'Failed to call Gemini API'
+      });
+    }
+  });
+
+  // Vite middleware setup
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa'
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.join(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (req: Request, res: Response) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();
