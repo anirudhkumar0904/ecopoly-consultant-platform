@@ -130,7 +130,8 @@ async function startServer() {
 
   const requireAdmin = async (req: Request, res: Response, next: NextFunction) => {
     if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
-    if (req.user.email?.includes('admin')) {
+    // Securely check Supabase metadata for the admin role instead of email substring matching
+    if (req.user.app_metadata?.role === 'admin' || req.user.user_metadata?.role === 'admin') {
       next();
     } else {
       res.status(403).json({ error: 'Forbidden: Admin access required' });
@@ -139,7 +140,14 @@ async function startServer() {
 
   const requireConsultant = async (req: Request, res: Response, next: NextFunction) => {
     if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
-    next();
+    // Securely query the public.users table to verify this identity has a linked consultant profile
+    const { data: profile, error } = await supabase.from('users').select('consultant_id').eq('id', req.user.id).single();
+    
+    if (profile?.consultant_id) {
+      next();
+    } else {
+      res.status(403).json({ error: 'Forbidden: Consultant profile required' });
+    }
   };
 
   // --- AUTH API ROUTES ---
