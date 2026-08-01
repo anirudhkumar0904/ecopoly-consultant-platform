@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { SidebarNav } from './components/SidebarNav';
 import { RegistrationStep } from './components/RegistrationStep';
 import { AcceptancePortal } from './components/AcceptancePortal';
@@ -10,11 +11,12 @@ import { WorkflowDiagram } from './components/WorkflowDiagram';
 import { CodeExporter } from './components/CodeExporter';
 import { Consultant } from './types';
 import { INITIAL_CONSULTANTS } from './data/mockData';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { Login } from './pages/Login';
+import { ConsultantRoute, AdminRoute, SuperAdminRoute } from './components/auth/RoleRoute';
 
-export default function App() {
-  const [activeTab, setActiveTab] = useState<string>('registration');
+function AppLayout() {
   const [consultants, setConsultants] = useState<Consultant[]>(INITIAL_CONSULTANTS);
-  const [selectedTokenForAcceptance, setSelectedTokenForAcceptance] = useState<string>('');
   const [currentConsultant, setCurrentConsultant] = useState<Consultant | null>(INITIAL_CONSULTANTS[0]);
 
   // Fetch consultants list from backend API
@@ -34,90 +36,38 @@ export default function App() {
     fetchConsultants();
   }, []);
 
-  // When new consultant registers
-  const handleRegistrationSuccess = (newConsultant: Consultant, acceptanceUrl: string) => {
-    setConsultants(prev => [newConsultant, ...prev]);
-    setSelectedTokenForAcceptance(newConsultant.token);
-    setCurrentConsultant(newConsultant);
-  };
-
-  // Navigate directly to Acceptance portal with token
-  const handleGoToAcceptance = (token: string) => {
-    setSelectedTokenForAcceptance(token);
-    setActiveTab('acceptance');
-  };
-
-  // When appointment is accepted
-  const handleAcceptanceSuccess = (acceptedConsultant: Consultant) => {
-    setConsultants(prev =>
-      prev.map(c => (c.id === acceptedConsultant.id ? acceptedConsultant : c))
-    );
-    setCurrentConsultant(acceptedConsultant);
-  };
-
   const pendingCount = consultants.filter(c => c.status === 'Pending').length;
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900 font-sans flex flex-col lg:flex-row antialiased selection:bg-emerald-500 selection:text-white">
       {/* Left Vertical Sidebar Navigation */}
-      <SidebarNav
-        activeTab={activeTab}
-        setActiveTab={setActiveTab}
-        pendingCount={pendingCount}
-      />
+      <SidebarNav pendingCount={pendingCount} />
 
       {/* Main Content Workspace on the Right */}
       <div className="flex-1 flex flex-col min-w-0 min-h-screen">
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-8">
-          {activeTab === 'registration' && (
-            <RegistrationStep
-              onRegistrationSuccess={handleRegistrationSuccess}
-              goToAcceptance={handleGoToAcceptance}
-            />
-          )}
+          <Routes>
+            {/* Public Routes */}
+            <Route path="/login" element={<Login />} />
+            
+            {/* Protected Role-Based Routes */}
+            <Route element={<ConsultantRoute />}>
+              <Route path="/learning" element={<LearningHub currentConsultant={currentConsultant} />} />
+              <Route path="/tasks" element={<TaskEngineAndMall consultants={consultants} currentConsultant={currentConsultant} />} />
+              <Route path="/ai" element={<AIAssistant />} />
+            </Route>
 
-          {activeTab === 'acceptance' && (
-            <AcceptancePortal
-              tokenFromProps={selectedTokenForAcceptance}
-              onAcceptanceSuccess={handleAcceptanceSuccess}
-              goToLearningHub={() => setActiveTab('learning')}
-            />
-          )}
+            <Route element={<AdminRoute />}>
+              <Route path="/admin" element={<AdminDashboard mode="admin" consultants={consultants} onConsultantsUpdate={setConsultants} goToAcceptance={() => {}} />} />
+              <Route path="/crm" element={<AdminDashboard mode="crm" consultants={consultants} onConsultantsUpdate={setConsultants} goToAcceptance={() => {}} />} />
+              <Route path="/workflow" element={<WorkflowDiagram />} />
+              <Route path="/code" element={<CodeExporter />} />
+            </Route>
 
-          {activeTab === 'learning' && (
-            <LearningHub currentConsultant={currentConsultant} />
-          )}
-
-          {activeTab === 'tasks' && (
-            <TaskEngineAndMall
-              consultants={consultants}
-              currentConsultant={currentConsultant}
-            />
-          )}
-
-          {activeTab === 'crm' && (
-            <AdminDashboard
-              mode="crm"
-              consultants={consultants}
-              onConsultantsUpdate={setConsultants}
-              goToAcceptance={handleGoToAcceptance}
-            />
-          )}
-
-          {activeTab === 'admin' && (
-            <AdminDashboard
-              mode="admin"
-              consultants={consultants}
-              onConsultantsUpdate={setConsultants}
-              goToAcceptance={handleGoToAcceptance}
-            />
-          )}
-
-          {activeTab === 'ai' && <AIAssistant />}
-
-          {activeTab === 'workflow' && <WorkflowDiagram />}
-
-          {activeTab === 'code' && <CodeExporter />}
+            {/* Default Route */}
+            <Route path="/" element={<Navigate to="/login" replace />} />
+            <Route path="*" element={<Navigate to="/login" replace />} />
+          </Routes>
         </main>
 
         {/* Global Footer */}
@@ -138,5 +88,15 @@ export default function App() {
         </footer>
       </div>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <BrowserRouter>
+      <AuthProvider>
+        <AppLayout />
+      </AuthProvider>
+    </BrowserRouter>
   );
 }
