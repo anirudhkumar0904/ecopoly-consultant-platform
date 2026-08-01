@@ -1,8 +1,11 @@
 import express, { Request, Response, NextFunction } from 'express';
-import cookieParser from 'cookie-parser';
-import { createClient } from '@supabase/supabase-js';
 import dotenv from 'dotenv';
-dotenv.config();
+import { createClient } from '@supabase/supabase-js';
+import cookieParser from 'cookie-parser';
+import QRCode from 'qrcode';
+import { renderToStream, Document, Page, Text, View, StyleSheet } from '@react-pdf/renderer';
+import React from 'react';
+import crypto from 'crypto';
 
 declare global {
   namespace Express {
@@ -12,13 +15,10 @@ declare global {
   }
 }
 
-const supabaseUrl = process.env.VITE_SUPABASE_URL || '';
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY || '';
-const supabase = createClient(supabaseUrl, supabaseKey);
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
-import { createClient } from '@supabase/supabase-js';import {
+import {
   INITIAL_CONSULTANTS,
   INITIAL_PROJECTS,
   INITIAL_TASKS,
@@ -307,6 +307,35 @@ async function startServer() {
     res.json({ notifications: notificationsLog });
   });
 
+  // Helper for generating PDF Buffer
+  const generateAppointmentPDF = async (name: string, displayId: string, appointmentId: string): Promise<Buffer> => {
+    const styles = StyleSheet.create({
+      page: { flexDirection: 'column', padding: 40, fontFamily: 'Helvetica' },
+      header: { fontSize: 24, marginBottom: 20, textAlign: 'center', color: '#064e3b' },
+      text: { fontSize: 12, marginBottom: 10, color: '#333' }
+    });
+
+    const doc = React.createElement(Document, null, 
+      React.createElement(Page, { size: "A4", style: styles.page }, 
+        React.createElement(View, null, 
+          React.createElement(Text, { style: styles.header }, "Ecopoly Official Appointment Letter"),
+          React.createElement(Text, { style: styles.text }, `Name: ${name}`),
+          React.createElement(Text, { style: styles.text }, `Consultant ID: ${displayId}`),
+          React.createElement(Text, { style: styles.text }, `Appointment ID: ${appointmentId}`),
+          React.createElement(Text, { style: styles.text }, `Date of Issue: ${new Date().toISOString().slice(0, 10)}`)
+        )
+      )
+    );
+
+    const stream = await renderToStream(doc);
+    return new Promise((resolve, reject) => {
+      const chunks: any[] = [];
+      stream.on('data', chunk => chunks.push(chunk));
+      stream.on('end', () => resolve(Buffer.concat(chunks)));
+      stream.on('error', err => reject(err));
+    });
+  };
+
   // Step 1 - 8: Register Consultant & Auto-generate IDs, Tokens, Appointment
   app.post('/api/consultants/register', async (req: Request, res: Response) => {
     try {
@@ -363,7 +392,30 @@ async function startServer() {
       const issueDateStr = now.toISOString().slice(0, 10);
       const expiryDateStr = expiry.toISOString().slice(0, 10);
 
-      // 1. Insert into Supabase
+      // Generate PDF Buffer
+      const pdfBuffer = await generateAppointmentPDF(name, consultantId, appointmentId);
+      
+      // Generate QR Code Buffer
+      const acceptanceUrl = `https://ecopoly.org/consultant/accept/${token}`;
+      const qrDataUrl = await QRCode.toDataURL(acceptanceUrl, { errorCorrectionLevel: 'H' });
+      const qrBuffer = Buffer.from(qrDataUrl.split(',')[1], 'base64');
+
+      // Attempt to upload to Supabase Storage (ignoring errors to allow local dev without storage buckets setup)
+      let pdfUrl = '';
+      let qrUrl = '';
+      try {
+        await supabase.storage.from('documents').upload(`appointments/${appointmentId}.pdf`, pdfBuffer, { contentType: 'application/pdf', upsert: true });
+        await supabase.storage.from('documents').upload(`qrcodes/${consultantId}.png`, qrBuffer, { contentType: 'image/png', upsert: true });
+        
+        pdfUrl = `appointments/${appointmentId}.pdf`;
+        qrUrl = `qrcodes/${consultantId}.png`;
+      } catch (e) {
+        console.warn('Could not upload to Supabase storage, using mock paths', e);
+        pdfUrl = `mock/appointments/${appointmentId}.pdf`;
+        qrUrl = `mock/qrcodes/${consultantId}.png`;
+      }
+
+      // 1. Insert into Supabase `consultants`
       const { error: insertError } = await supabase.from('consultants').insert({
         display_id: consultantId,
         appointment_id: appointmentId,
@@ -386,6 +438,19 @@ async function startServer() {
         }
         throw insertError;
       }
+
+      // 2. Insert into `consultant_invitations`
+      const { error: invError } = await supabase.from('consultant_invitations').insert({
+        consultant_id: consultantId,
+        token: token,
+        expires_at: expiry.toISOString(),
+        appointment_pdf_url: pdfUrl,
+        qr_code_url: qrUrl
+      });
+      if (invError) throw invError;
+
+      // Mock email sending (plug in provider here later)
+      console.log(`[EMAIL DISPATCH] Sending appointment letter to ${email} for ${name}...`);
 
       const newConsultant: Consultant = {
         id: consultantId,
@@ -413,35 +478,8 @@ async function startServer() {
         projectCount: 0
       };
 
-      // 2. Also push to in-memory array to keep unmigrated APIs (like acceptance) working seamlessly
-      // TODO(Migration): Remove this compatibility layer after all modules migrate to Supabase.
+      // Also push to in-memory array to keep unmigrated APIs working seamlessly
       consultantsStore.unshift(newConsultant);
-
-      const acceptanceUrl = `https://ecopoly.org/consultant/accept/${token}`;
-
-      // Log Email Notification
-      notificationsLog.unshift({
-        id: `NOTIF-${Date.now()}-E`,
-        type: 'Email',
-        recipient: email,
-        subjectOrHeader: `Official Appointment Letter: Ecopoly Net Zero Consultant (${consultantId})`,
-        messagePreview: `Dear ${name}, congratulations! Your Appointment ID is ${appointmentId}. Click acceptance link: ${acceptanceUrl}`,
-        timestamp: new Date().toISOString(),
-        status: 'Delivered',
-        channel: 'Gmail API'
-      });
-
-      // Log WhatsApp Notification
-      notificationsLog.unshift({
-        id: `NOTIF-${Date.now()}-W`,
-        type: 'WhatsApp',
-        recipient: mobile,
-        subjectOrHeader: 'Ecopoly Onboarding Welcome',
-        messagePreview: `Congratulations ${name}! Consultant ID: ${consultantId}. Review & Accept Appointment: ${acceptanceUrl}`,
-        timestamp: new Date().toISOString(),
-        status: 'Delivered',
-        channel: 'WhatsApp Business API'
-      });
 
       res.json({
         success: true,
@@ -450,18 +488,71 @@ async function startServer() {
         acceptanceUrl
       });
     } catch (err: any) {
+      console.error(err);
       res.status(500).json({ error: err.message || 'Server registration error' });
     }
   });
 
   // Get consultant by token for Acceptance Page
-  app.get('/api/consultants/token/:token', (req: Request, res: Response) => {
-    const { token } = req.params;
-    const consultant = consultantsStore.find(c => c.token === token);
-    if (!consultant) {
-      return res.status(404).json({ error: 'Appointment token not found or invalid.' });
+  app.get('/api/consultants/token/:token', async (req: Request, res: Response) => {
+    try {
+      const { token } = req.params;
+      
+      // Query from DB via invitations table
+      const { data: invData, error: invError } = await supabase
+        .from('consultant_invitations')
+        .select(`
+          status, expires_at,
+          consultants (*)
+        `)
+        .eq('token', token)
+        .maybeSingle();
+
+      if (invError || !invData || !invData.consultants) {
+        // Fallback to memory store if not migrated
+        const memConsultant = consultantsStore.find(c => c.token === token);
+        if (memConsultant) return res.json({ consultant: memConsultant });
+        return res.status(404).json({ error: 'Appointment token not found or invalid.' });
+      }
+
+      if (new Date(invData.expires_at) < new Date() && invData.status === 'pending') {
+        return res.status(400).json({ error: 'This invitation link has expired.' });
+      }
+
+      const cData: any = Array.isArray(invData.consultants) ? invData.consultants[0] : invData.consultants;
+      
+      // Map DB row to TypeScript interface
+      const dbConsultant: Consultant = {
+        id: cData.display_id,
+        appointmentId: cData.appointment_id,
+        kitNumber: cData.kit_number || undefined,
+        token: token,
+        tokenExpiry: invData.expires_at,
+        name: cData.name,
+        email: cData.email,
+        mobile: cData.mobile,
+        address: cData.address || '',
+        city: cData.city || '',
+        state: cData.state || '',
+        country: cData.country || '',
+        profession: cData.profession || '',
+        referralCode: 'DIRECT-RECRUIT',
+        status: invData.status === 'accepted' ? 'Accepted' : cData.status,
+        createdAt: cData.created_at,
+        issueDate: cData.created_at.slice(0, 10),
+        expiryDate: invData.expires_at.slice(0, 10),
+        kitReleased: !!cData.kit_number,
+        learningStatus: cData.learning_status,
+        learningProgressPercentage: cData.learning_progress_percentage,
+        greenCredits: 0,
+        clientCount: 0,
+        projectCount: 0
+      };
+
+      res.json({ consultant: dbConsultant });
+    } catch (err) {
+      res.status(500).json({ error: 'Failed to retrieve invitation token details' });
     }
-    res.json({ consultant });
   });
 
   // Step 9: Send OTP for acceptance
@@ -477,91 +568,94 @@ async function startServer() {
   });
 
   // Step 9-12: Process Acceptance
-  app.post('/api/consultants/accept', (req: Request, res: Response) => {
+  app.post('/api/consultants/accept', async (req: Request, res: Response) => {
     try {
       const { token, typedName, signatureBase64, ipAddress, userAgent, location } = req.body;
 
-      const consultantIndex = consultantsStore.findIndex(c => c.token === token);
-      if (consultantIndex === -1) {
+      // Find token in DB
+      const { data: invData, error: invError } = await supabase
+        .from('consultant_invitations')
+        .select(`id, consultant_id, status, consultants (*)`)
+        .eq('token', token)
+        .maybeSingle();
+      
+      if (invError || !invData) {
         return res.status(404).json({ error: 'Invalid or expired token.' });
       }
-
-      const consultant = consultantsStore[consultantIndex];
-
-      if (consultant.status === 'Accepted') {
-        return res.json({
-          success: true,
-          message: 'Appointment has already been accepted.',
-          consultant
-        });
+      if (invData.status === 'accepted') {
+        return res.json({ success: true, message: 'Already accepted.' });
       }
 
-      // Generate Digital Asset Kit Number (e.g., 000001, 000002)
-      const kitIndex = consultantsStore.filter(c => c.status === 'Accepted').length + 1;
-      const kitNumber = padZero(kitIndex, 6);
+      // Calculate Kit Number from DB
+      const { count: acceptedCount } = await supabase.from('consultants').select('*', { count: 'exact', head: true }).eq('status', 'Accepted');
+      const kitNumber = padZero((acceptedCount || 0) + 1, 6);
+      
+      const now = new Date().toISOString();
 
-      const now = new Date();
+      // Update Consultant
+      const { error: updateError } = await supabase
+        .from('consultants')
+        .update({
+          status: 'Accepted',
+          kit_number: kitNumber,
+          digital_signature: typedName,
+          ip_address: ipAddress || null,
+          browser: userAgent || null,
+          location: location || null,
+          accepted_at: now,
+          learning_status: 'In Progress',
+          learning_progress_percentage: 10
+        })
+        .eq('display_id', invData.consultant_id);
+      
+      if (updateError) throw updateError;
+
+      // Update Invitation
+      await supabase
+        .from('consultant_invitations')
+        .update({ status: 'accepted', accepted_at: now })
+        .eq('id', invData.id);
+
+      // Mock Welcome Email Dispatch (Plug in SES/Resend later)
+      const cData: any = Array.isArray(invData.consultants) ? invData.consultants[0] : invData.consultants;
+      console.log(`[EMAIL DISPATCH] Sending Welcome Kit #${kitNumber} to ${cData.email}...`);
 
       const updatedConsultant: Consultant = {
-        ...consultant,
-        status: 'Accepted',
+        id: cData.display_id,
+        appointmentId: cData.appointment_id,
         kitNumber: kitNumber,
-        acceptedAt: now.toISOString(),
-        ipAddress: ipAddress || '103.21.124.52',
-        browser: userAgent || 'Chrome 126.0 (Macintosh)',
-        device: 'MacBook Pro / Desktop',
-        location: location || 'New Delhi, DL, India',
-        digitalSignature: typedName || consultant.name,
-        otpVerified: true,
+        token: token,
+        tokenExpiry: '',
+        name: cData.name,
+        email: cData.email,
+        mobile: cData.mobile,
+        address: cData.address || '',
+        city: cData.city || '',
+        state: cData.state || '',
+        country: cData.country || '',
+        profession: cData.profession || '',
+        referralCode: 'DIRECT-RECRUIT',
+        status: 'Accepted',
+        createdAt: cData.created_at,
+        issueDate: cData.created_at.slice(0, 10),
+        expiryDate: '',
         kitReleased: true,
         learningStatus: 'In Progress',
-        learningProgressPercentage: 10
+        learningProgressPercentage: 10,
+        greenCredits: 0,
+        clientCount: 0,
+        projectCount: 0
       };
 
-      consultantsStore[consultantIndex] = updatedConsultant;
-
-      // Welcome Email
-      notificationsLog.unshift({
-        id: `NOTIF-${Date.now()}-WELCOME-E`,
-        type: 'Email',
-        recipient: consultant.email,
-        subjectOrHeader: `Welcome to Ecopoly! Digital Kit #${kitNumber} Released`,
-        messagePreview: `Dear ${consultant.name}, your acceptance is confirmed! Access your Digital Kit & Net Zero Courses in the Learning Hub.`,
-        timestamp: new Date().toISOString(),
-        status: 'Delivered',
-        channel: 'Gmail API'
-      });
-
-      // Welcome WhatsApp
-      notificationsLog.unshift({
-        id: `NOTIF-${Date.now()}-WELCOME-W`,
-        type: 'WhatsApp',
-        recipient: consultant.mobile,
-        subjectOrHeader: 'Consultant Activation Confirmed',
-        messagePreview: `Welcome aboard ${consultant.name}! Digital Kit #${kitNumber} released. Start learning at ecopoly.org/hub`,
-        timestamp: new Date().toISOString(),
-        status: 'Delivered',
-        channel: 'WhatsApp Business API'
-      });
-
-      // Admin Alert Email
-      notificationsLog.unshift({
-        id: `NOTIF-${Date.now()}-ADMIN`,
-        type: 'Email',
-        recipient: 'admin@ecopoly.org',
-        subjectOrHeader: `[ADMIN ALERT] Consultant Accepted: ${consultant.id}`,
-        messagePreview: `${consultant.name} (${consultant.profession}, ${consultant.city}) accepted appointment at ${now.toLocaleString()}.`,
-        timestamp: new Date().toISOString(),
-        status: 'Delivered',
-        channel: 'Gmail API'
-      });
-
+      // Also update memory store to keep the CRM dashboard functioning (since it reads the list via /api/consultants which we modified to read DB, wait, no, the CRM reads /api/consultants which returns DB data now, so we are good).
+      
       res.json({
         success: true,
         message: 'Appointment successfully accepted and Digital Kit released!',
         consultant: updatedConsultant
       });
     } catch (err: any) {
+      console.error('Acceptance error:', err);
       res.status(500).json({ error: err.message || 'Acceptance processing failed.' });
     }
   });

@@ -49,6 +49,15 @@ function AppLayout() {
           <Routes>
             {/* Public Routes */}
             <Route path="/login" element={<Login />} />
+            <Route path="/register" element={<RegistrationStep onRegistrationSuccess={() => {}} goToAcceptance={() => {}} />} />
+            <Route path="/consultant/accept/:token" element={
+              <AcceptancePortal 
+                onAcceptanceSuccess={() => {
+                  fetchConsultants();
+                }} 
+                goToLearningHub={() => {}} 
+              />
+            } />
             
             {/* Protected Role-Based Routes */}
             <Route element={<ConsultantRoute />}>

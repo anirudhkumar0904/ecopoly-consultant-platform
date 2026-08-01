@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
+import { useParams, useNavigate } from 'react-router-dom';
 import { Consultant } from '../types';
 import { generateQRCodeSVG } from '../utils/qrGenerator';
 import { ShieldCheck, CheckSquare, Edit3, Smartphone, Key, Lock, Sparkles, AlertCircle, ArrowRight } from 'lucide-react';
@@ -14,7 +15,18 @@ export const AcceptancePortal: React.FC<AcceptancePortalProps> = ({
   onAcceptanceSuccess,
   goToLearningHub
 }) => {
-  const [tokenInput, setTokenInput] = useState(tokenFromProps || 'a8f9e12c4b56d78e90a1b2c3d4e5f67890123456789abcdef0123456789abcde');
+  const { token: routeToken } = useParams();
+  const navigate = useNavigate();
+  
+  const [tokenInput, setTokenInput] = useState(tokenFromProps || routeToken || '');
+  useEffect(() => {
+    if (tokenInput && (tokenInput !== 'a8f9e12c4b56d78e90a1b2c3d4e5f67890123456789abcdef0123456789abcde')) {
+      fetchConsultantByToken(tokenInput);
+    } else if (routeToken) {
+      setTokenInput(routeToken);
+      fetchConsultantByToken(routeToken);
+    }
+  }, [routeToken]);
   const [consultant, setConsultant] = useState<Consultant | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -269,17 +281,17 @@ export const AcceptancePortal: React.FC<AcceptancePortalProps> = ({
                 You are officially activated as an Ecopoly Net Zero Consultant. Your Digital Asset Kit Number is <strong className="text-emerald-800 font-mono text-sm">#{acceptedSuccess.kitNumber || '000001'}</strong>.
               </p>
             </div>
-
-            <div className="pt-2">
-              <button
-                id="enter-learning-hub-btn"
-                onClick={goToLearningHub}
-                className="px-6 py-3.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-sm shadow-md transition-all inline-flex items-center space-x-2"
-              >
-                <span>Access Digital Kit & Learning Hub</span>
-                <ArrowRight className="w-4 h-4" />
-              </button>
-            </div>
+            {/* Final Step Action */}
+        <div className="flex justify-end pt-4">
+          <button
+            type="button"
+            onClick={() => navigate('/login')}
+            className="flex items-center space-x-2 bg-emerald-600 hover:bg-emerald-700 text-white px-8 py-3 rounded-xl font-bold shadow-sm hover:shadow transition-all"
+          >
+            <span>Proceed to Login</span>
+            <ArrowRight className="w-5 h-5" />
+          </button>
+        </div>
           </div>
 
           {/* Audit Capture Summary Card */}
